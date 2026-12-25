@@ -23,6 +23,9 @@
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || '';
   const ASSET_BASE = SCRIPT_SRC ? new URL('./', SCRIPT_SRC).href : '/assets/kimi-token-usage/';
   const DATA_URL = new URL('context.json', ASSET_BASE).href;
+  const API_PATH = '/api/v1';
+  const CREDENTIAL_KEY = 'kimi-web.server-credential';
+  const SERVER_ORIGIN_KEY = 'kimi-desktop-server-origin';
   const PANEL_ID = 'kimi-token-usage-panel';
   const STYLE_ID = 'kimi-token-usage-style';
   const WALLPAPER_STYLE_ID = 'kimi-token-usage-wallpaper';
@@ -30,6 +33,10 @@
   const WALLPAPER_MARK_END = '/* kimi-token-usage:wallpaper:end */';
   const REFRESH_MS = 4000;
   const PANEL_WIDTH = 360;
+  const REMOTE_STATS_TTL_MS = 8000;
+  const REMOTE_STATS_FULL_REFRESH_MS = 60_000;
+  const REMOTE_TURNS_PAGE_SIZE = 200;
+  const REMOTE_TURNS_MAX_PAGES = 10;
   // Scoped-style attribute used by Kimi Code's own .ui-menu component. Read
   // from the live DOM when possible; this is only a fallback for the first
   // click before any native menu has rendered.
@@ -41,7 +48,14 @@
     // UI language ("使用 ..." vs "Used ...").
     const group = document.querySelector('.ctx-group');
     const label = group ? group.getAttribute('aria-label') || '' : '';
-    if (label.includes('使用') || label.includes('上下文')) return 'zh';
+    if (
+      label.includes('使用') ||
+      label.includes('上下文') ||
+      label.includes('已用') ||
+      label.includes('剩余')
+    ) {
+      return 'zh';
+    }
     if (/\bUsed\b/i.test(label)) return 'en';
     const nav = (navigator.language || '').toLowerCase();
     if (nav.startsWith('zh')) return 'zh';
@@ -290,6 +304,7 @@ html.ktu-ready.ktu-clicked .ctx-group::before {
     transition: none;
   }
 }
+html.ktu-panel-open .ui-tip-surface.ktu-context-tip,
 html.ktu-panel-open .ui-tip__bubble.ktu-context-tip,
 html.ktu-panel-open .tooltip-element.ktu-context-tip {
   display: none !important;
@@ -330,6 +345,20 @@ ${WALLPAPER_MARK_END}
   let data = null;
   let dataAt = 0;
   let dataPromise = null;
+  let summary = null;
+  let summaryFor = '';
+  let summaryAt = 0;
+  let summaryPromise = null;
+  let summaryPromiseFor = '';
+  let credentialCache = { value: '', at: 0 };
+  let hostCache = new Map();
+  let hostPromises = new Map();
+  let remoteStats = null;
+  let remoteStatsFor = '';
+  let remoteStatsAt = 0;
+  let remoteStatsPromise = null;
+  let remoteStatsPromiseFor = '';
+  let remoteStates = new Map();
   let refreshTimer = 0;
   let resizeFrame = 0;
   let rootObserver = null;
@@ -512,14 +541,34 @@ ${WALLPAPER_MARK_END}
 
   function parseUsageText(text) {
     if (!text) return null;
-    const match = String(text).match(
-      /(?:使用|Used)\s*([\d.,]+)\s*([kKmM]?)\s*\/\s*([\d.,]+)\s*([kKmM]?)\s*tokens\s*\((\d+)%\)/i
+    const raw = String(text);
+    const num = '([\\d.,]+)\\s*([kKmMgG]?)';
+    const ring = new RegExp(
+      `(?:已用|Used)\\s*${num}\\s*[·•・]\\s*(?:剩余\\s*)?${num}\\s*(?:left\\s+)?(?:/|of)\\s*${num}\\s*\\((\\d+)%\\)`,
+      'i'
     );
-    if (!match) return null;
-    const used = toNumber(match[1], match[2]);
-    const max = toNumber(match[3], match[4]);
-    const pct = Number(match[5]);
-    if (!Number.isFinite(used) || !Number.isFinite(max) || max <= 0) return null;
+    const legacy = new RegExp(
+      `(?:使用|Used)\\s*${num}\\s*\\/\\s*${num}\\s*(?:tokens\\s*)?\\((\\d+)%\\)`,
+      'i'
+    );
+    let used;
+    let max;
+    let pct;
+    const ringMatch = raw.match(ring);
+    if (ringMatch) {
+      used = toNumber(ringMatch[1], ringMatch[2]);
+      max = toNumber(ringMatch[5], ringMatch[6]);
+      pct = Number(ringMatch[7]);
+    } else {
+      const legacyMatch = raw.match(legacy);
+      if (!legacyMatch) return null;
+      used = toNumber(legacyMatch[1], legacyMatch[2]);
+      max = toNumber(legacyMatch[3], legacyMatch[4]);
+      pct = Number(legacyMatch[5]);
+    }
+    if (!Number.isFinite(used) || !Number.isFinite(max) || max <= 0 || !Number.isFinite(pct)) {
+      return null;
+    }
     return { used, max, pct };
   }
 
@@ -528,7 +577,7 @@ ${WALLPAPER_MARK_END}
     const label = group ? group.getAttribute('aria-label') : '';
     let parsed = parseUsageText(label);
     if (parsed) return parsed;
-    const bubbles = document.querySelectorAll('.ui-tip__bubble, .tooltip-element, .mention-tip');
+    const bubbles = document.querySelectorAll('.ui-tip-surface, .ui-tip__bubble, .tooltip-element, .mention-tip');
     for (const bubble of bubbles) {
       parsed = parseUsageText(bubble.textContent || '');
       if (parsed) return parsed;
@@ -546,7 +595,7 @@ ${WALLPAPER_MARK_END}
       }
     }
     const active = document.querySelector(
-      '.se-item.is-active[data-session-id], .se-item.active[data-session-id], [data-session-id].is-active, [data-session-id].active, [data-session-id][aria-current="page"]'
+      '.se.on[data-session-id], .se.active[data-session-id], .se-item.is-active[data-session-id], .se-item.active[data-session-id], [data-session-id].is-active, [data-session-id].active, [data-session-id][aria-current="page"]'
     );
     return active ? active.getAttribute('data-session-id') || '' : '';
   }
@@ -582,6 +631,392 @@ ${WALLPAPER_MARK_END}
       dataPromise = null;
     });
     return dataPromise;
+  }
+
+  function apiBase() {
+    let origin = '';
+    try {
+      const query = new URLSearchParams(window.location.search).get('kimi_origin');
+      const stored = window.sessionStorage.getItem(SERVER_ORIGIN_KEY);
+      origin = query || stored || window.location.origin;
+    } catch {
+      origin = window.location.origin;
+    }
+    try {
+      const url = new URL(origin);
+      url.pathname = url.pathname.replace(/\/v1\/?$/, '').replace(/\/$/, '');
+      url.search = '';
+      url.hash = '';
+      return url.toString().replace(/\/$/, '');
+    } catch {
+      return '';
+    }
+  }
+
+  function apiCredential() {
+    const ttl = credentialCache.value ? 30_000 : 2000;
+    if (Date.now() - credentialCache.at < ttl) return credentialCache.value;
+    let credential = '';
+    for (const storage of [window.localStorage, window.sessionStorage]) {
+      try {
+        const raw = storage.getItem(CREDENTIAL_KEY);
+        if (!raw) continue;
+        let value = raw;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.credential !== 'string' || !parsed.credential) continue;
+            if (Number(parsed.expiresAt) > 0 && Number(parsed.expiresAt) <= Date.now()) continue;
+            value = parsed.credential;
+          }
+        } catch {
+          // Legacy values store the token directly.
+        }
+        if (typeof value === 'string' && value.trim()) {
+          credential = value.trim();
+          break;
+        }
+      } catch {
+        // Storage may be unavailable; callers fall back to native data.
+      }
+    }
+    credentialCache = { value: credential, at: Date.now() };
+    return credential;
+  }
+
+  function apiHeaders(credential) {
+    const headers = { Accept: 'application/json' };
+    if (credential) headers.Authorization = `Bearer ${credential}`;
+    return headers;
+  }
+
+  async function apiRequest(url) {
+    const credential = apiCredential();
+    try {
+      const response = await fetch(url, {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: apiHeaders(credential),
+      });
+      if (!response.ok) return null;
+      const body = await response.json();
+      if (!body || body.code !== 0) return null;
+      return body.data === undefined ? null : body.data;
+    } catch {
+      return null;
+    }
+  }
+
+  function sessionApiBase(sessionId, hostId) {
+    const base = apiBase();
+    const sessionPath = `${API_PATH}/sessions/${encodeURIComponent(sessionId)}`;
+    if (!hostId) return `${base}${sessionPath}`;
+    return `${base}${API_PATH}/hosts/${encodeURIComponent(hostId)}/proxy${sessionPath}`;
+  }
+
+  function resolveSessionHost(sessionId) {
+    if (!sessionId) return Promise.resolve('');
+    if (hostCache.has(sessionId)) return Promise.resolve(hostCache.get(sessionId));
+    if (hostPromises.has(sessionId)) return hostPromises.get(sessionId);
+    const base = apiBase();
+    const request = apiRequest(
+      `${base}${API_PATH}/sessions/${encodeURIComponent(sessionId)}?hosts=include`
+    )
+      .then((data) => {
+        if (!data) return hostCache.has(sessionId) ? hostCache.get(sessionId) : '';
+        const hostId = typeof data.host_id === 'string' ? data.host_id : '';
+        hostCache.set(sessionId, hostId);
+        return hostId;
+      })
+      .finally(() => {
+        hostPromises.delete(sessionId);
+      });
+    hostPromises.set(sessionId, request);
+    return request;
+  }
+
+  async function loadSummary(sessionId, force) {
+    if (!sessionId) return null;
+    if (!force && summary && summaryFor === sessionId && Date.now() - summaryAt < 1500) {
+      return summary;
+    }
+    if (summaryPromise && summaryPromiseFor === sessionId) return summaryPromise;
+    const credential = apiCredential();
+    const request = (async () => {
+      try {
+        const hostId = await resolveSessionHost(sessionId);
+        const response = await fetch(
+          `${sessionApiBase(sessionId, hostId)}/context/summary?agent_id=main`,
+          {
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: apiHeaders(credential),
+          }
+        );
+        if (!response.ok) return summary;
+        const body = await response.json();
+        const payload = body && body.code === 0 ? body.data : null;
+        if (!payload || !payload.tokens) return summary;
+        const used = Math.max(0, Number(payload.tokens.used) || 0);
+        const max = Math.max(0, Number(payload.tokens.max) || 0);
+        const groups = Array.isArray(payload.groups) ? payload.groups : [];
+        if (used <= 0 && max <= 0 && groups.length === 0) return summary;
+        summary = {
+          used,
+          max,
+          groups,
+          model: typeof payload.model === 'string' ? payload.model : '',
+          capturedAt: Number(payload.captured_at) || Date.now(),
+          hostId,
+        };
+        summaryFor = sessionId;
+        summaryAt = Date.now();
+      } catch {
+        // Keep native or wire data when the local API is unreachable.
+      }
+      return summary;
+    })();
+    summaryPromise = request;
+    summaryPromiseFor = sessionId;
+    const clear = () => {
+      if (summaryPromise === request) {
+        summaryPromise = null;
+        summaryPromiseFor = '';
+      }
+    };
+    request.then(clear, clear);
+    return request;
+  }
+
+  function toCount(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function toMillis(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+    if (typeof value === 'string' && value) {
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    return 0;
+  }
+
+  function statsFromTurn(turn) {
+    const result = {
+      ordinal: Number(turn && turn.ordinal) || 0,
+      cacheRead: 0,
+      cacheInput: 0,
+      outputTokens: 0,
+      decodeMs: 0,
+      steps: 0,
+      latest: null,
+    };
+    if (!turn || typeof turn !== 'object') return result;
+    const rememberLatest = (startedAt, endedAt, durationMs, output) => {
+      if (!(output > 0 && durationMs > 0)) return;
+      result.outputTokens += output;
+      result.decodeMs += durationMs;
+      result.steps += 1;
+      const at = endedAt || startedAt;
+      const speed = Math.round((output / (durationMs / 1000)) * 10) / 10;
+      if (!result.latest || at >= result.latest.at) {
+        result.latest = { at, tokens: output, ms: durationMs, speed };
+      }
+    };
+    const steps = Array.isArray(turn.steps) ? turn.steps : [];
+    let measuredSteps = 0;
+    for (const step of steps) {
+      const usage = step && typeof step.usage === 'object' ? step.usage : null;
+      if (!usage) continue;
+      measuredSteps += 1;
+      const read = toCount(usage.input_cache_read);
+      const other = toCount(usage.input_other);
+      const creation = toCount(usage.input_cache_creation);
+      result.cacheRead += read;
+      result.cacheInput += other + read + creation;
+      const startedAt = toMillis(step.started_at);
+      const endedAt = toMillis(step.ended_at);
+      rememberLatest(startedAt, endedAt, startedAt > 0 && endedAt > startedAt ? endedAt - startedAt : 0, toCount(usage.output));
+    }
+    if (measuredSteps === 0 && turn.usage && typeof turn.usage === 'object') {
+      const usage = turn.usage;
+      const read = toCount(usage.input_cache_read);
+      const other = toCount(usage.input_other);
+      const creation = toCount(usage.input_cache_creation);
+      result.cacheRead += read;
+      result.cacheInput += other + read + creation;
+      const startedAt = toMillis(turn.started_at);
+      const endedAt = toMillis(turn.ended_at);
+      rememberLatest(startedAt, endedAt, startedAt > 0 && endedAt > startedAt ? endedAt - startedAt : 0, toCount(usage.output));
+    }
+    return result;
+  }
+
+  function aggregateRemoteStats(sessionId, hostId, state) {
+    const turns = [...state.turns.values()].sort((a, b) => a.ordinal - b.ordinal);
+    let cacheRead = 0;
+    let cacheInput = 0;
+    let outputTokens = 0;
+    let decodeMs = 0;
+    let steps = 0;
+    let latest = null;
+    for (const turn of turns) {
+      cacheRead += turn.cacheRead;
+      cacheInput += turn.cacheInput;
+      outputTokens += turn.outputTokens;
+      decodeMs += turn.decodeMs;
+      steps += turn.steps;
+      if (turn.latest && (!latest || turn.latest.at >= latest.at)) latest = turn.latest;
+    }
+    return {
+      sessionId,
+      hostId,
+      cacheRead: Math.round(cacheRead),
+      cacheInput: Math.round(cacheInput),
+      cacheHit: cacheInput > 0 ? Math.round((cacheRead / cacheInput) * 10000) / 10000 : 0,
+      outputTokens: Math.round(outputTokens),
+      decodeMs: Math.round(decodeMs),
+      outputSteps: steps,
+      outputFallbackSteps: 0,
+      outputSpeed: decodeMs > 0 ? Math.round((outputTokens / (decodeMs / 1000)) * 10) / 10 : 0,
+      outputLatestSpeed: latest ? latest.speed : 0,
+      outputLatestTokens: latest ? Math.round(latest.tokens) : 0,
+      outputLatestMs: latest ? Math.round(latest.ms) : 0,
+    };
+  }
+
+  async function fetchRemoteTurns(base, hostId, sessionId, beforeOrdinal) {
+    const query = new URLSearchParams();
+    query.set('page_size', String(REMOTE_TURNS_PAGE_SIZE));
+    if (beforeOrdinal !== undefined && beforeOrdinal !== null) {
+      query.set('before_ordinal', String(beforeOrdinal));
+    }
+    const url =
+      `${base}${API_PATH}/hosts/${encodeURIComponent(hostId)}/proxy` +
+      `${API_PATH}/sessions/${encodeURIComponent(sessionId)}/agents/main/turns?${query.toString()}`;
+    const data = await apiRequest(url);
+    if (!data || !Array.isArray(data.turns)) return null;
+    return data;
+  }
+
+  function loadRemoteStats(sessionId) {
+    if (!sessionId) return Promise.resolve(null);
+    if (remoteStats && remoteStatsFor === sessionId && Date.now() - remoteStatsAt < REMOTE_STATS_TTL_MS) {
+      return Promise.resolve(remoteStats);
+    }
+    if (remoteStatsPromise && remoteStatsPromiseFor === sessionId) return remoteStatsPromise;
+    const base = apiBase();
+    const request = (async () => {
+      try {
+        const hostId = await resolveSessionHost(sessionId);
+        if (!hostId) return null;
+        let state = remoteStates.get(sessionId);
+        if (state && state.hostId !== hostId) {
+          remoteStates.delete(sessionId);
+          state = undefined;
+        }
+        if (!state) {
+          state = { hostId, turns: new Map(), fullAt: 0 };
+          remoteStates.set(sessionId, state);
+        }
+        const full = !state.fullAt || Date.now() - state.fullAt > REMOTE_STATS_FULL_REFRESH_MS;
+        const latestPage = await fetchRemoteTurns(base, hostId, sessionId);
+        if (!latestPage) {
+          return state.turns.size > 0 ? aggregateRemoteStats(sessionId, hostId, state) : null;
+        }
+        const target = full ? new Map() : state.turns;
+        const rememberTurns = (turns) => {
+          let minOrdinal;
+          for (const turn of turns) {
+            if (!turn || typeof turn !== 'object') continue;
+            const key = String(turn.turn_id ?? turn.ordinal ?? '');
+            if (!key) continue;
+            const stats = statsFromTurn(turn);
+            target.set(key, stats);
+            if (minOrdinal === undefined || stats.ordinal < minOrdinal) minOrdinal = stats.ordinal;
+          }
+          return minOrdinal;
+        };
+        let cursor = rememberTurns(latestPage.turns);
+        let complete = true;
+        if (full && latestPage.has_more && cursor !== undefined) {
+          let hasMore = true;
+          let pages = 0;
+          while (hasMore && pages < REMOTE_TURNS_MAX_PAGES) {
+            const older = await fetchRemoteTurns(base, hostId, sessionId, cursor);
+            if (!older || older.turns.length === 0) {
+              complete = false;
+              break;
+            }
+            const olderCursor = rememberTurns(older.turns);
+            if (olderCursor === undefined || olderCursor >= cursor) break;
+            cursor = olderCursor;
+            hasMore = !!older.has_more;
+            pages += 1;
+          }
+        }
+        if (full) {
+          if (!complete) {
+            for (const [key, value] of state.turns) {
+              if (!target.has(key)) target.set(key, value);
+            }
+          }
+          state.turns = target;
+          if (complete) state.fullAt = Date.now();
+        }
+        return aggregateRemoteStats(sessionId, hostId, state);
+      } catch {
+        return null;
+      }
+    })();
+    remoteStatsPromise = request;
+    remoteStatsPromiseFor = sessionId;
+    request.then(
+      (value) => {
+        if (value && remoteStatsPromiseFor === sessionId) {
+          remoteStats = value;
+          remoteStatsFor = sessionId;
+          remoteStatsAt = Date.now();
+        }
+        if (remoteStatsPromise === request) {
+          remoteStatsPromise = null;
+          remoteStatsPromiseFor = '';
+        }
+      },
+      () => {
+        if (remoteStatsPromise === request) {
+          remoteStatsPromise = null;
+          remoteStatsPromiseFor = '';
+        }
+      }
+    );
+    return request;
+  }
+
+  function summaryBreakdown(value) {
+    if (!value || !Array.isArray(value.groups) || value.groups.length === 0) return null;
+    let system = 0;
+    let tools = 0;
+    let messages = 0;
+    for (const group of value.groups) {
+      if (!group || typeof group !== 'object') continue;
+      const tokens = Math.max(0, Math.round(Number(group.tokens) || 0));
+      if (group.role === 'system') system += tokens;
+      else if (group.role === 'definition') tools += tokens;
+      else messages += tokens;
+    }
+    if (system + tools + messages <= 0) return null;
+    return { system, tools, messages, known: true };
+  }
+
+  function loadLive(force) {
+    const sessionId = currentSessionId();
+    return Promise.all([
+      loadData(force),
+      loadSummary(sessionId, force),
+      loadRemoteStats(sessionId),
+    ]);
   }
 
   function entryFor(sessionId) {
@@ -691,15 +1126,22 @@ ${WALLPAPER_MARK_END}
     }
     const native = nativeUsage();
     const sessionId = currentSessionId();
-    const entry = entryFor(sessionId);
-    const used = native ? native.used : Number(entry && entry.used) || 0;
-    const max = native ? native.max : Number(entry && entry.limit) || 0;
-    const pct = native
-      ? native.pct
-      : max > 0
-        ? Math.min(100, Math.ceil((used / max) * 100))
-        : 0;
-    const breakdown = scaleBreakdown(entry, used);
+    const localEntry = entryFor(sessionId);
+    const remote = remoteStats && remoteStatsFor === sessionId ? remoteStats : null;
+    const entry = localEntry || remote;
+    const live = summary && summaryFor === sessionId ? summary : null;
+    const used = live ? live.used : native ? native.used : Number(entry && entry.used) || 0;
+    const max =
+      live && live.max > 0
+        ? live.max
+        : native && native.max > 0
+          ? native.max
+          : Number(entry && entry.limit) || 0;
+    const pct = max > 0 ? Math.min(100, Math.ceil((used / max) * 100)) : 0;
+    const liveBreakdown = summaryBreakdown(live);
+    const breakdown = liveBreakdown
+      ? scaleBreakdown(liveBreakdown, used)
+      : scaleBreakdown(entry, used);
 
     const hasTotal = used > 0 || max > 0;
     panelEls.pct.textContent = hasTotal ? `${pct}%` : '—';
@@ -821,7 +1263,7 @@ ${WALLPAPER_MARK_END}
     stopRefresh();
     refreshTimer = window.setInterval(() => {
       if (!open) return;
-      loadData(true).then(render);
+      loadLive(true).then(render);
     }, REFRESH_MS);
   }
 
@@ -839,7 +1281,7 @@ ${WALLPAPER_MARK_END}
   function hideContextTooltip() {
     if (!open) return;
     const label = contextTipText();
-    for (const bubble of document.querySelectorAll('.ui-tip__bubble, .tooltip-element')) {
+    for (const bubble of document.querySelectorAll('.ui-tip-surface, .ui-tip__bubble, .tooltip-element')) {
       const text = (bubble.textContent || '').trim();
       bubble.classList.toggle('ktu-context-tip', !!label && text === label);
     }
@@ -864,8 +1306,8 @@ ${WALLPAPER_MARK_END}
         for (const node of mutation.addedNodes) {
           if (node.nodeType !== 1) continue;
           if (
-            node.matches?.('.ui-tip__bubble, .tooltip-element') ||
-            node.querySelector?.('.ui-tip__bubble, .tooltip-element')
+            node.matches?.('.ui-tip-surface, .ui-tip__bubble, .tooltip-element') ||
+            node.querySelector?.('.ui-tip-surface, .ui-tip__bubble, .tooltip-element')
           ) {
             hideContextTooltip();
             return;
@@ -883,7 +1325,7 @@ ${WALLPAPER_MARK_END}
     tipLastAt = 0;
     if (tipObserver) tipObserver.disconnect();
     tipObserver = null;
-    document.querySelectorAll('.ui-tip__bubble.ktu-context-tip, .tooltip-element.ktu-context-tip').forEach((bubble) => {
+    document.querySelectorAll('.ui-tip-surface.ktu-context-tip, .ui-tip__bubble.ktu-context-tip, .tooltip-element.ktu-context-tip').forEach((bubble) => {
       bubble.classList.remove('ktu-context-tip');
     });
   }
@@ -900,7 +1342,7 @@ ${WALLPAPER_MARK_END}
     render();
     placePanel();
     startRefresh();
-    loadData(true).then(() => {
+    loadLive(true).then(() => {
       if (open) {
         render();
         placePanel();
@@ -1008,11 +1450,21 @@ ${WALLPAPER_MARK_END}
       },
       close: closePanel,
       refresh: () => loadData(true).then(render),
-      get open() {
+      get isOpen() {
         return open;
       },
       get data() {
         return data;
+      },
+      get summary() {
+        return summary;
+      },
+      get remote() {
+        return remoteStats && remoteStatsFor === currentSessionId() ? remoteStats : null;
+      },
+      get hostId() {
+        const sessionId = currentSessionId();
+        return hostCache.has(sessionId) ? hostCache.get(sessionId) : '';
       },
       destroy,
     };
@@ -1050,6 +1502,20 @@ ${WALLPAPER_MARK_END}
     open = false;
     data = null;
     dataAt = 0;
+    summary = null;
+    summaryFor = '';
+    summaryAt = 0;
+    summaryPromise = null;
+    summaryPromiseFor = '';
+    credentialCache = { value: '', at: 0 };
+    hostCache = new Map();
+    hostPromises = new Map();
+    remoteStats = null;
+    remoteStatsFor = '';
+    remoteStatsAt = 0;
+    remoteStatsPromise = null;
+    remoteStatsPromiseFor = '';
+    remoteStates = new Map();
     if (window.__kimiTokenUsage) window.__kimiTokenUsage = null;
   }
 

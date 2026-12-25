@@ -31,13 +31,19 @@ node $tu install
 
 ## 数据口径
 
-- 总量和百分比来自原生 `.ctx-group` 的 `aria-label`，与悬浮提示完全一致。
-- 三段明细来自当前会话 `~/.kimi-code/sessions/<workspace>/<session>/agents/main/wire.jsonl`：
+- 优先调用 `GET /api/v1/sessions/<id>/context/summary`，用服务端返回的 `tokens.used` / `tokens.max` 和 `groups`：
+  - `role=system` → 系统提示词
+  - `role=definition` → 工具定义
+  - 其余 role → 对话消息
+- 远程主机会话：先调用 `GET /api/v1/sessions/<id>?hosts=include` 取 `host_id`，有值时把接口换成主机代理 `/api/v1/hosts/<hostId>/proxy/api/v1/sessions/<id>/context/summary`；缓存命中率和输出速度改从 `.../agents/main/turns` 的步骤用量统计。本机会话继续直接访问本地接口。
+- 桌面端本地服务器鉴权由主进程通过 `webRequest` 自动注入 `Authorization`，页面 `localStorage` 通常没有凭据；页内脚本不应因为读不到凭据而跳过 API 请求。原生按钮文案同时支持旧版「使用 X / Y tokens (N%)」和新版「已用 X · 剩余 Y / Z (N%)」。
+- 接口不可用时回退到原生 `.ctx-group` 的 `aria-label`，再回退到 `~/.kimi-code/sessions/<workspace>/<session>/agents/main/wire.jsonl`：
   - `profile.bind.systemPrompt` → 系统提示词
   - `llm.tools_snapshot.tools` → 工具定义
   - `context.append_message.message` → 对话消息
-- 字符启发式估算后，按原生总量等比校准；面板用 `~` 标记近似值。
-- 后台每 5 秒重算，页内每 4 秒读取。
+- 上限缺失时使用 `~/.kimi-code/config.toml` 里当前模型的 `max_context_size`。`context.json` 每个会话都带 `limit` 和 `limitSource`。
+- 接口不可用时三段是字符启发式估算，按总量等比校准，面板用 `~` 标记近似值。
+- 后台每 5 秒重算，页内每 4 秒刷新。
 
 ## 壁纸适配
 
@@ -48,9 +54,10 @@ node $tu install
 | 现象 | 处理 |
 | --- | --- |
 | 左键没反应 | `node $tu install`，重启或 Ctrl+R |
-| 三段是 `—` | 当前会话还没有 wire 日志；发一条消息，或 `node $tu refresh` |
+| 三段是 `—` | 本机会话还没有 wire 日志：发一条消息或 `node $tu refresh`；远程会话检查主机连接后按 Ctrl+R 重载页内脚本 |
 | 壁纸开启后面板不透明 | 确认壁纸已注入；本插件会自动追加规则，仍不行就重启 |
-| 数字有偏差 | 三段是近似值；总量和百分比来自原生按钮 |
+| 上限显示 0 或没有 `/ 上限` | 检查当前模型在 `config.toml` 里的 `max_context_size`，运行 `node $tu refresh` 后重开面板 |
+| 数字有偏差 | 接口可用时以服务端 `used` / `max` 为准；接口不可用时三段是近似值 |
 | Kimi Code 更新后消失 | `node $tu install`；自动刷新进程通常会自动补回 |
 
 ## 移除
