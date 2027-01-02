@@ -1,6 +1,6 @@
 ---
 name: kimi-token-usage
-description: 查看、排查或调整 Kimi Code 的上下文用量面板：左键上下文按钮打开系统提示词/工具定义/对话消息明细，壁纸插件运行时自动透明模糊。
+description: 查看、排查或调整 Kimi Code 的上下文用量面板：2.10+ 在原生右键菜单里追加缓存命中率与模型输出速度，旧版左键打开自绘明细，壁纸插件运行时自动透明模糊。
 ---
 
 # Kimi 上下文用量
@@ -45,15 +45,21 @@ node $tu install
 - 接口不可用时三段是字符启发式估算，按总量等比校准，面板用 `~` 标记近似值。
 - 后台每 5 秒重算，页内每 4 秒刷新。
 
+## 原生菜单增强（Kimi Code 2.10+）
+
+- 触发器是 `button.ctx-group.ctx-trigger[aria-haspopup="dialog"]`，点击后由宿主渲染 `.ui-menu.ctx-card`；检测到这种触发器时插件不拦截点击，旧的自绘面板只在没有原生菜单的旧版客户端启用。
+- 插件用 MutationObserver 监听 `.ctx-summary-body`，在末尾插入 `.ktu-native-extra`（缓存命中率 + 模型输出速度两行，样式与原生行一致），行内 `data-ktu-tip` 悬停用插件自己的玻璃 tooltip；菜单关闭后自动移除并停止轮询，打开期间每 4 秒刷新。
+
 ## 壁纸适配
 
-不修改壁纸插件源码。页内脚本检测 `html.kimi-wallpaper-on` / `#kimi-wallpaper-style`，在运行时把一段带标记的玻璃规则追加到壁纸注入的样式里，使用 `--kw-menu-surface`、`--kw-card-border` 和 `blur(20px) saturate(1.15)`。壁纸关闭或重新注入后会自动补回。
+不修改壁纸插件源码。页内脚本检测 `html.kimi-wallpaper-on` / `#kimi-wallpaper-style`，在运行时把一段带标记的玻璃规则追加到壁纸注入的样式里，使用 `--kw-menu-surface`、`--kw-card-border` 和 `blur(20px) saturate(1.15)`。原生 `.ctx-card` 在 `.composer-card` 内，后者在壁纸模式下自带 `backdrop-filter`（形成 backdrop root 会让弹层模糊失效）。不要关闭 `.composer-card` 的模糊，否则输入框背景会失去玻璃效果；脚本改为在 `.chat-dock`（backdrop root 之外）插入 `#ktu-native-backdrop` 模糊垫层，用相对 `.chat-dock` 的绝对定位（不能用 fixed：`.con` 的 `container-type` 会成为 fixed 后代的包含块，导致坐标偏移），打开期间逐帧对齐 `.ctx-card` 的矩形和圆角，弹层关闭或壁纸关闭时移除。壁纸关闭或重新注入后会自动补回。
 
 ## 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
 | 左键没反应 | `node $tu install`，重启或 Ctrl+R |
+| 2.10+ 原生菜单里没有缓存率/输出速度 | 确认页内脚本已更新（`status` 显示“已安装且是最新”），然后重启或 Ctrl+R；旧版自绘面板在新版会被原生菜单替代 |
 | 三段是 `—` | 本机会话还没有 wire 日志：发一条消息或 `node $tu refresh`；远程会话检查主机连接后按 Ctrl+R 重载页内脚本 |
 | 壁纸开启后面板不透明 | 确认壁纸已注入；本插件会自动追加规则，仍不行就重启 |
 | 上限显示 0 或没有 `/ 上限` | 检查当前模型在 `config.toml` 里的 `max_context_size`，运行 `node $tu refresh` 后重开面板 |

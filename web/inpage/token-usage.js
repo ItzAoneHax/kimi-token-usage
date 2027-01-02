@@ -57,6 +57,10 @@
       return 'zh';
     }
     if (/\bUsed\b/i.test(label)) return 'en';
+    const cardTitle = document.querySelector('.ctx-card .ctx-card-title');
+    const titleText = cardTitle ? (cardTitle.textContent || '').trim() : '';
+    if (titleText === '上下文') return 'zh';
+    if (/^context$/i.test(titleText)) return 'en';
     const nav = (navigator.language || '').toLowerCase();
     if (nav.startsWith('zh')) return 'zh';
     if (nav.startsWith('en')) return 'en';
@@ -279,12 +283,72 @@
     transition: none;
   }
 }
-html.ktu-ready .ctx-group {
+/* Rows injected into Kimi Code's own context card (2.10+). The native card
+   already styles its own rows; these bind to the same type scale and spacing
+   tokens so the extra rows read as part of the menu. */
+.ktu-native-extra {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1, 4px);
+  padding-top: var(--space-1-5, 6px);
+  border-top: var(--p-hairline, 1px) solid var(--color-line, rgba(255, 255, 255, 0.2));
+  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+}
+.ktu-native-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5, 6px);
+  font-size: var(--text-xs, 12px);
+  line-height: 1.45;
+  white-space: nowrap;
+  font-variant-numeric: proportional-nums;
+}
+.ktu-native-dot {
+  flex: none;
+  width: var(--space-2, 8px);
+  height: var(--space-2, 8px);
+  border-radius: var(--radius-context-segment, 2px);
+}
+.ktu-native-dot-cache {
+  background: #34d399;
+}
+.ktu-native-dot-speed {
+  background: #f59e0b;
+}
+.ktu-native-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text, #fff);
+}
+.ktu-native-value {
+  margin-left: auto;
+  color: var(--color-text-muted, #9a9a9a);
+  font-variant-numeric: tabular-nums;
+}
+/* Native .ctx-card lives inside .composer-card, whose own backdrop-filter makes
+   it a backdrop root and blocks the card's blur from sampling the wallpaper.
+   This layer sits in .chat-dock (outside that root) under the card and provides
+   the blurred backdrop without turning off the composer's blur. It is absolute
+   inside .chat-dock because .con (container-type: inline-size) is a containing
+   block for fixed descendants, so viewport coordinates would be misapplied. */
+#ktu-native-backdrop {
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  box-sizing: border-box;
+  background: transparent;
+  -webkit-backdrop-filter: blur(20px) saturate(1.15);
+  backdrop-filter: blur(20px) saturate(1.15);
+}
+/* Native 2.10+ trigger already supplies its own hover/open states, so the
+   legacy circular hover overlay only applies to the old non-button trigger. */
+html.ktu-ready .ctx-group:not(.ctx-trigger) {
   position: relative;
   cursor: pointer;
   border-radius: 999px;
 }
-html.ktu-ready .ctx-group::before {
+html.ktu-ready .ctx-group:not(.ctx-trigger)::before {
   content: '';
   position: absolute;
   inset: -4px;
@@ -293,14 +357,14 @@ html.ktu-ready .ctx-group::before {
   pointer-events: none;
   transition: background 120ms var(--ease-out, ease-out);
 }
-html.ktu-ready .ctx-group:hover::before {
+html.ktu-ready .ctx-group:not(.ctx-trigger):hover::before {
   background: color-mix(in srgb, #ffffff 14%, transparent);
 }
-html.ktu-ready.ktu-clicked .ctx-group::before {
+html.ktu-ready.ktu-clicked .ctx-group:not(.ctx-trigger)::before {
   background: transparent;
 }
 @media (prefers-reduced-motion: reduce) {
-  html.ktu-ready .ctx-group::before {
+  html.ktu-ready .ctx-group:not(.ctx-trigger)::before {
     transition: none;
   }
 }
@@ -333,6 +397,15 @@ html.kimi-wallpaper-on #kimi-token-usage-row-tip {
   backdrop-filter: blur(20px) saturate(1.15) !important;
   border: 1px solid var(--kw-card-border, rgba(255, 255, 255, 0.18)) !important;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28) !important;
+}
+/* Native 2.10+ context card: glass surface. Its blur is supplied by the
+   #ktu-native-backdrop layer underneath, so the composer card keeps its own
+   blur while the menu is open. */
+html.kimi-wallpaper-on .ctx-card {
+  background: var(--kw-menu-surface, var(--color-menu-bg, rgba(41, 41, 41, 0.44))) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(1.15) !important;
+  backdrop-filter: blur(20px) saturate(1.15) !important;
+  border-color: var(--kw-card-border, var(--color-line, rgba(255, 255, 255, 0.18))) !important;
 }
 ${WALLPAPER_MARK_END}
 `;
@@ -369,6 +442,15 @@ ${WALLPAPER_MARK_END}
   let tipObserver = null;
   let tipLastAt = 0;
   let rowTipEl = null;
+  let nativeObserver = null;
+  let nativeSyncFrame = 0;
+  let nativeRefreshTimer = 0;
+  let nativeActive = false;
+  let nativeLoaded = false;
+  let nativeBackdropEl = null;
+  let nativeBackdropCard = null;
+  let nativeBackdropFrame = 0;
+  let nativeBackdropKey = '';
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -444,6 +526,323 @@ ${WALLPAPER_MARK_END}
   function syncWallpaper() {
     injectWallpaperStyle();
     if (panel) panel.classList.toggle('ktu-wallpaper-on', wallpaperActive());
+    syncNativeBackdrop();
+  }
+
+  // Kimi Code 2.10+ ships its own context popover (.ctx-card) with a richer
+  // role breakdown. Those builds get the native menu enhanced in place; older
+  // builds keep the custom panel above.
+  function hasNativeContextMenu() {
+    return Boolean(document.querySelector('.ctx-group[aria-haspopup="dialog"], .ctx-group.ctx-trigger'));
+  }
+
+  function isNativeContextGroup(group) {
+    if (!group) return false;
+    if (group.getAttribute('aria-haspopup') === 'dialog') return true;
+    return group.classList.contains('ctx-trigger');
+  }
+
+  function nativeSummaryBodies() {
+    return Array.from(document.querySelectorAll('.ctx-summary-body'));
+  }
+
+  function teardownNativeBackdrop() {
+    if (nativeBackdropFrame) window.cancelAnimationFrame(nativeBackdropFrame);
+    nativeBackdropFrame = 0;
+    nativeBackdropCard = null;
+    nativeBackdropKey = '';
+    if (nativeBackdropEl) {
+      nativeBackdropEl.remove();
+      nativeBackdropEl = null;
+    }
+  }
+
+  function ensureNativeBackdropEl(parent) {
+    if (!nativeBackdropEl) {
+      nativeBackdropEl = el('div', '');
+      nativeBackdropEl.id = 'ktu-native-backdrop';
+      nativeBackdropEl.setAttribute('aria-hidden', 'true');
+    }
+    if (nativeBackdropEl.parentElement !== parent) {
+      parent.insertBefore(nativeBackdropEl, parent.firstElementChild);
+    }
+    return nativeBackdropEl;
+  }
+
+  function placeNativeBackdrop() {
+    if (!nativeBackdropEl || !nativeBackdropCard || !nativeBackdropCard.isConnected) return;
+    const rect = nativeBackdropCard.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) {
+      if (nativeBackdropEl.style.display !== 'none') nativeBackdropEl.style.display = 'none';
+      return;
+    }
+    const parent = nativeBackdropEl.parentElement;
+    if (!parent) return;
+    const host = parent.getBoundingClientRect();
+    const left = rect.left - host.left - parent.clientLeft;
+    const top = rect.top - host.top - parent.clientTop;
+    const radius = getComputedStyle(nativeBackdropCard).borderTopLeftRadius || '12px';
+    const key = `${left.toFixed(2)}|${top.toFixed(2)}|${rect.width.toFixed(2)}|${rect.height.toFixed(2)}|${radius}`;
+    if (key === nativeBackdropKey) return;
+    nativeBackdropKey = key;
+    nativeBackdropEl.style.display = '';
+    nativeBackdropEl.style.left = `${left.toFixed(2)}px`;
+    nativeBackdropEl.style.top = `${top.toFixed(2)}px`;
+    nativeBackdropEl.style.width = `${rect.width.toFixed(2)}px`;
+    nativeBackdropEl.style.height = `${rect.height.toFixed(2)}px`;
+    nativeBackdropEl.style.borderRadius = radius;
+  }
+
+  function tickNativeBackdrop() {
+    nativeBackdropFrame = 0;
+    if (destroyed) return;
+    if (!wallpaperActive()) {
+      teardownNativeBackdrop();
+      return;
+    }
+    let card = nativeBackdropCard;
+    if (!card || !card.isConnected) {
+      card = document.querySelector('.ctx-card');
+      const parent = card && card.closest ? card.closest('.chat-dock') : null;
+      if (!card || !parent || !parent.contains(card)) {
+        teardownNativeBackdrop();
+        return;
+      }
+      nativeBackdropCard = card;
+      ensureNativeBackdropEl(parent);
+      nativeBackdropKey = '';
+    }
+    if (!nativeBackdropEl || !nativeBackdropEl.isConnected) {
+      const parent = card.closest ? card.closest('.chat-dock') : null;
+      if (!parent || !parent.contains(card)) {
+        teardownNativeBackdrop();
+        return;
+      }
+      ensureNativeBackdropEl(parent);
+      nativeBackdropKey = '';
+    }
+    placeNativeBackdrop();
+    nativeBackdropFrame = window.requestAnimationFrame(tickNativeBackdrop);
+  }
+
+  function syncNativeBackdrop() {
+    if (destroyed) {
+      teardownNativeBackdrop();
+      return;
+    }
+    if (!wallpaperActive()) {
+      teardownNativeBackdrop();
+      return;
+    }
+    const card = document.querySelector('.ctx-card');
+    const parent = card && card.closest ? card.closest('.chat-dock') : null;
+    if (!card || !parent || !parent.contains(card)) {
+      teardownNativeBackdrop();
+      return;
+    }
+    ensureNativeBackdropEl(parent);
+    nativeBackdropCard = card;
+    nativeBackdropKey = '';
+    placeNativeBackdrop();
+    if (!nativeBackdropFrame) {
+      nativeBackdropFrame = window.requestAnimationFrame(tickNativeBackdrop);
+    }
+  }
+
+  function setText(node, value) {
+    if (node && node.textContent !== value) node.textContent = value;
+  }
+
+  function cacheInfo(entry) {
+    const known = !!entry && Number(entry.cacheInput) > 0;
+    const hit = known ? Math.max(0, Math.min(1, Number(entry.cacheHit) || 0)) : 0;
+    return { known, hit, text: known ? `${Math.round(hit * 100)}%` : '—' };
+  }
+
+  function cacheTip(entry, text) {
+    if (!entry || !(Number(entry.cacheInput) > 0)) return '';
+    const cacheRead = Number(entry.cacheRead || 0).toLocaleString();
+    const cacheInput = Number(entry.cacheInput || 0).toLocaleString();
+    return text.lang === 'en'
+      ? `Cache read ${cacheRead} / input ${cacheInput} tokens`
+      : `缓存读取 ${cacheRead} / 输入 ${cacheInput} tokens`;
+  }
+
+  function speedInfo(entry) {
+    const known = !!entry && Number(entry.decodeMs) > 0 && Number(entry.outputTokens) > 0;
+    const speed = known ? Number(entry.outputSpeed) || 0 : 0;
+    return { known, speed, text: known ? `${speed.toFixed(1)} tok/s` : '—' };
+  }
+
+  function speedTip(entry, text) {
+    if (!entry || !(Number(entry.decodeMs) > 0 && Number(entry.outputTokens) > 0)) return '';
+    const totalTokens = Number(entry.outputTokens || 0).toLocaleString();
+    const decodeSeconds = (Number(entry.decodeMs) / 1000).toFixed(1);
+    const steps = Number(entry.outputSteps) || 0;
+    const fallbackSteps = Number(entry.outputFallbackSteps) || 0;
+    const fallbackPart =
+      fallbackSteps > 0
+        ? text.lang === 'en'
+          ? ` · ${fallbackSteps} steps corrected`
+          : ` · ${fallbackSteps} 步修正`
+        : '';
+    const speed = Number(entry.outputSpeed) || 0;
+    const latestSpeed = Number(entry.outputLatestSpeed || speed) || 0;
+    const latestTokens = Number(entry.outputLatestTokens || 0).toLocaleString();
+    const latestSeconds = (Number(entry.outputLatestMs || 0) / 1000).toFixed(1);
+    return text.lang === 'en'
+      ? `${totalTokens} output tokens / ${decodeSeconds}s decode · ${steps} steps${fallbackPart} · latest ${latestSpeed.toFixed(1)} (${latestTokens} tokens / ${latestSeconds}s)`
+      : `输出 ${totalTokens} tokens / 解码 ${decodeSeconds} 秒 · ${steps} 步${fallbackPart} · 最近一步 ${latestSpeed.toFixed(1)}（${latestTokens} tokens / ${latestSeconds} 秒）`;
+  }
+
+  function buildNativeRow(kind) {
+    const row = el('div', 'ktu-native-row');
+    row.dataset.ktuNativeRow = kind;
+    const dot = el('span', `ktu-native-dot ktu-native-dot-${kind}`);
+    const label = el('span', 'ktu-native-label');
+    const value = el('span', 'ktu-native-value', '—');
+    row.append(dot, label, value);
+    row.addEventListener('pointerover', () => showRowTip(row));
+    row.addEventListener('pointerout', (event) => {
+      if (event.relatedTarget && row.contains(event.relatedTarget)) return;
+      hideRowTip();
+    });
+    return row;
+  }
+
+  function ensureNativeExtra(body) {
+    let extra = null;
+    for (const child of body.children) {
+      if (child.classList && child.classList.contains('ktu-native-extra')) {
+        extra = child;
+        break;
+      }
+    }
+    if (!extra) {
+      extra = el('div', 'ktu-native-extra');
+      extra.dataset.ktuNative = '1';
+      extra.append(buildNativeRow('cache'), buildNativeRow('speed'));
+    }
+    if (body.lastElementChild !== extra) body.appendChild(extra);
+    return extra;
+  }
+
+  function renderNativeExtras(bodies) {
+    const list = bodies || nativeSummaryBodies();
+    if (list.length === 0) return;
+    const text = makeText();
+    const sessionId = currentSessionId();
+    const localEntry = entryFor(sessionId);
+    const remote = remoteStats && remoteStatsFor === sessionId ? remoteStats : null;
+    const entry = localEntry || remote;
+    const cache = cacheInfo(entry);
+    const speed = speedInfo(entry);
+    const cacheTipText = cacheTip(entry, text);
+    const speedTipText = speedTip(entry, text);
+    for (const body of list) {
+      const extra = ensureNativeExtra(body);
+      const cacheRow = extra.querySelector('[data-ktu-native-row="cache"]');
+      const speedRow = extra.querySelector('[data-ktu-native-row="speed"]');
+      if (cacheRow) {
+        setText(cacheRow.querySelector('.ktu-native-label'), text.cache);
+        setText(cacheRow.querySelector('.ktu-native-value'), cache.text);
+        if (cacheTipText) {
+          if (cacheRow.dataset.ktuTip !== cacheTipText) cacheRow.dataset.ktuTip = cacheTipText;
+        } else if (cacheRow.dataset.ktuTip) {
+          delete cacheRow.dataset.ktuTip;
+        }
+      }
+      if (speedRow) {
+        setText(speedRow.querySelector('.ktu-native-label'), text.speed);
+        setText(speedRow.querySelector('.ktu-native-value'), speed.text);
+        if (speedTipText) {
+          if (speedRow.dataset.ktuTip !== speedTipText) speedRow.dataset.ktuTip = speedTipText;
+        } else if (speedRow.dataset.ktuTip) {
+          delete speedRow.dataset.ktuTip;
+        }
+      }
+    }
+  }
+
+  function stopNativeRefresh() {
+    if (nativeRefreshTimer) {
+      window.clearInterval(nativeRefreshTimer);
+      nativeRefreshTimer = 0;
+    }
+  }
+
+  function startNativeRefresh() {
+    if (nativeRefreshTimer) return;
+    nativeRefreshTimer = window.setInterval(() => {
+      if (nativeSummaryBodies().length === 0) {
+        stopNativeRefresh();
+        nativeActive = false;
+        nativeLoaded = false;
+        hideRowTip();
+        return;
+      }
+      loadLive(true).then(() => {
+        if (nativeSummaryBodies().length > 0) renderNativeExtras();
+      });
+    }, REFRESH_MS);
+  }
+
+  function syncNative() {
+    if (destroyed) return;
+    const bodies = nativeSummaryBodies();
+    if (bodies.length === 0) {
+      teardownNativeBackdrop();
+      if (nativeActive) {
+        nativeActive = false;
+        nativeLoaded = false;
+        stopNativeRefresh();
+        hideRowTip();
+      }
+      return;
+    }
+    nativeActive = true;
+    renderNativeExtras(bodies);
+    syncNativeBackdrop();
+    startNativeRefresh();
+    if (!nativeLoaded) {
+      nativeLoaded = true;
+      loadLive(true).then(() => {
+        if (nativeSummaryBodies().length > 0) renderNativeExtras();
+      });
+    }
+  }
+
+  function scheduleNativeSync() {
+    if (nativeSyncFrame || destroyed) return;
+    nativeSyncFrame = window.requestAnimationFrame(() => {
+      nativeSyncFrame = 0;
+      syncNative();
+    });
+  }
+
+  function mutationsTouchNative(records) {
+    const selector = '.ctx-card, .ctx-summary-body, .m-ctx-sheet-body';
+    for (const record of records) {
+      const target = record.target;
+      if (target && target.nodeType === 1 && target.closest) {
+        if (target.closest('.ctx-card, .ctx-summary-body, .m-ctx-sheet-body, .ctx-group')) return true;
+      }
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches && (node.matches(selector) || node.matches('.ctx-group, .ctx-trigger'))) return true;
+        if (node.querySelector && node.querySelector(selector)) return true;
+      }
+      for (const node of record.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches && node.matches(selector)) return true;
+        if (node.querySelector && node.querySelector(selector)) return true;
+      }
+    }
+    return false;
+  }
+
+  function onNativeMutations(records) {
+    if (mutationsTouchNative(records)) scheduleNativeSync();
   }
 
   function buildPanel() {
@@ -1182,48 +1581,13 @@ ${WALLPAPER_MARK_END}
     setRowTip(panelEls.toolsRow, breakdown.known ? tokenTip(TEXT.tools, breakdown.tools) : '');
     setRowTip(panelEls.messagesRow, breakdown.known ? tokenTip(TEXT.messages, breakdown.messages) : '');
 
-    const cacheKnown = !!entry && Number(entry.cacheInput) > 0;
-    const cacheHit = cacheKnown ? Math.max(0, Math.min(1, Number(entry.cacheHit) || 0)) : 0;
-    panelEls.cache.textContent = cacheKnown ? `${Math.round(cacheHit * 100)}%` : '—';
-    if (cacheKnown) {
-      const cacheRead = Number(entry.cacheRead || 0).toLocaleString();
-      const cacheInput = Number(entry.cacheInput || 0).toLocaleString();
-      setRowTip(
-        panelEls.cacheRow,
-        TEXT.lang === 'en'
-          ? `Cache read ${cacheRead} / input ${cacheInput} tokens`
-          : `缓存读取 ${cacheRead} / 输入 ${cacheInput} tokens`
-      );
-    } else {
-      setRowTip(panelEls.cacheRow, '');
-    }
+    const cache = cacheInfo(entry);
+    panelEls.cache.textContent = cache.text;
+    setRowTip(panelEls.cacheRow, cacheTip(entry, TEXT));
 
-    const speedKnown = !!entry && Number(entry.decodeMs) > 0 && Number(entry.outputTokens) > 0;
-    const outputSpeed = speedKnown ? Number(entry.outputSpeed) || 0 : 0;
-    panelEls.speed.textContent = speedKnown ? `${outputSpeed.toFixed(1)} tok/s` : '—';
-    if (speedKnown) {
-      const totalTokens = Number(entry.outputTokens || 0).toLocaleString();
-      const decodeSeconds = (Number(entry.decodeMs) / 1000).toFixed(1);
-      const steps = Number(entry.outputSteps) || 0;
-      const fallbackSteps = Number(entry.outputFallbackSteps) || 0;
-      const fallbackPart =
-        fallbackSteps > 0
-          ? TEXT.lang === 'en'
-            ? ` · ${fallbackSteps} steps corrected`
-            : ` · ${fallbackSteps} 步修正`
-          : '';
-      const latestSpeed = Number(entry.outputLatestSpeed || outputSpeed) || 0;
-      const latestTokens = Number(entry.outputLatestTokens || 0).toLocaleString();
-      const latestSeconds = (Number(entry.outputLatestMs || 0) / 1000).toFixed(1);
-      setRowTip(
-        panelEls.speedRow,
-        TEXT.lang === 'en'
-          ? `${totalTokens} output tokens / ${decodeSeconds}s decode · ${steps} steps${fallbackPart} · latest ${latestSpeed.toFixed(1)} (${latestTokens} tokens / ${latestSeconds}s)`
-          : `输出 ${totalTokens} tokens / 解码 ${decodeSeconds} 秒 · ${steps} 步${fallbackPart} · 最近一步 ${latestSpeed.toFixed(1)}（${latestTokens} tokens / ${latestSeconds} 秒）`
-      );
-    } else {
-      setRowTip(panelEls.speedRow, '');
-    }
+    const speed = speedInfo(entry);
+    panelEls.speed.textContent = speed.text;
+    setRowTip(panelEls.speedRow, speedTip(entry, TEXT));
 
     panelEls.note.hidden = breakdown.known;
     panelEls.note.textContent = breakdown.known ? TEXT.hint : TEXT.loading;
@@ -1372,6 +1736,8 @@ ${WALLPAPER_MARK_END}
     if (!target || !target.closest) return;
     const group = target.closest('.ctx-group');
     if (!group) return;
+    // Native 2.10+ menus open themselves; only hijack older non-button triggers.
+    if (isNativeContextGroup(group)) return;
     event.preventDefault();
     event.stopPropagation();
     document.documentElement.classList.add('ktu-clicked');
@@ -1407,6 +1773,7 @@ ${WALLPAPER_MARK_END}
     if (!target || !target.closest) return;
     const group = target.closest('.ctx-group');
     if (!group) return;
+    if (isNativeContextGroup(group)) return;
     event.preventDefault();
     event.stopPropagation();
     document.documentElement.classList.add('ktu-clicked');
@@ -1443,15 +1810,26 @@ ${WALLPAPER_MARK_END}
     document.addEventListener('keydown', onDocumentKeyDown, true);
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('scroll', onViewportChange, true);
+    if (document.body) {
+      nativeObserver = new MutationObserver(onNativeMutations);
+      nativeObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    scheduleNativeSync();
     window.__kimiTokenUsage = {
       open: () => {
         const group = document.querySelector('.ctx-group');
-        if (group) openPanel(group);
+        if (!group) return;
+        if (isNativeContextGroup(group)) {
+          if (group.getAttribute('aria-expanded') !== 'true') group.click();
+          scheduleNativeSync();
+          return;
+        }
+        openPanel(group);
       },
       close: closePanel,
       refresh: () => loadData(true).then(render),
       get isOpen() {
-        return open;
+        return open || nativeSummaryBodies().length > 0;
       },
       get data() {
         return data;
@@ -1474,6 +1852,15 @@ ${WALLPAPER_MARK_END}
     destroyed = true;
     stopRefresh();
     stopTipSuppression();
+    stopNativeRefresh();
+    teardownNativeBackdrop();
+    if (nativeObserver) nativeObserver.disconnect();
+    nativeObserver = null;
+    if (nativeSyncFrame) window.cancelAnimationFrame(nativeSyncFrame);
+    nativeSyncFrame = 0;
+    nativeActive = false;
+    nativeLoaded = false;
+    for (const extra of document.querySelectorAll('.ktu-native-extra')) extra.remove();
     if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
     resizeFrame = 0;
     document.removeEventListener('click', onDocumentClick, true);

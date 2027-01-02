@@ -1,8 +1,11 @@
 # Kimi 上下文用量
 
-升级 Kimi Code 输入框右下角的上下文按钮：**鼠标悬浮提示保持原生不变**，**左键点击**打开上下文用量面板，显示已用百分比、总量，以及系统提示词 / 工具定义 / 对话消息三段明细。
+升级 Kimi Code 输入框右下角的上下文按钮：**鼠标悬浮提示保持原生不变**。
 
-面板复用 Kimi Code 自己的菜单组件类（`.ui-menu`）、字体、颜色、圆角和阴影变量，浅色 / 深色主题自动跟随。检测到壁纸插件运行时，会把面板的透明和模糊规则追加进壁纸注入的 `#kimi-wallpaper-style`，让面板使用壁纸的 `--kw-menu-surface` 和 `--kw-card-border`，与背景保持一致。
+- **Kimi Code 2.10+**：原生左键菜单（`.ctx-card`）已经自带角色明细。插件不再拦截点击、也不再弹自己的面板，而是监听原生菜单并增强它：在明细下方追加 **缓存命中率** 和 **模型输出速度** 两行（带悬停详情），菜单重开、切换会话或每 4 秒刷新时自动更新。
+- **旧版 Kimi Code**：没有原生上下文菜单时，**左键点击**打开插件自绘的上下文用量面板，显示已用百分比、总量，以及系统提示词 / 工具定义 / 对话消息三段明细、缓存命中率和模型输出速度。
+
+自绘面板复用 Kimi Code 自己的菜单组件类（`.ui-menu`）、字体、颜色、圆角和阴影变量，浅色 / 深色主题自动跟随。检测到壁纸插件运行时，会把透明和模糊规则追加进壁纸注入的 `#kimi-wallpaper-style`，让面板与原生 `.ctx-card` 使用壁纸的 `--kw-menu-surface` 和 `--kw-card-border`，与背景保持一致。
 
 ## 安装
 
@@ -27,6 +30,8 @@ node $tu install
 
 ## 面板
 
+> 以下自绘面板用于旧版 Kimi Code；2.10+ 直接增强原生 `.ctx-card`，保留原生菜单的全部内容，只在 `.ctx-summary-body` 末尾追加缓存命中率和模型输出速度两行及其悬停详情。
+
 - 顶部：`上下文已用 15%` 和 `~154K / 1M`；上限优先来自本地 `context/summary` 接口，接口不可用时回退到 `config.toml` 的 `max_context_size`，避免第三方模型不返回 `ctxMax` 时百分比变成 0%。
 - 进度条：灰色 = 系统提示词，紫色 = 工具定义，蓝色 = 对话消息；按上限比例绘制。
 - 明细行：优先使用 `context/summary` 的 role 分组（`system` = 系统提示词，`definition` = 工具定义，其余 = 对话消息）；接口不可用时才按 `wire.jsonl` 估算。鼠标悬停行会显示插件自己的 tooltip，给出精确 token 数，不依赖浏览器 `title`。壁纸开启时该 tooltip 使用壁纸的 `--kw-tip-surface` 和 `blur(20px)`，关闭时回退为原生反色实心气泡。
@@ -45,8 +50,9 @@ node $tu install
 
 1. 检测 `html.kimi-wallpaper-on`、`#kimi-wallpaper-layer` 或 `window.__kimiWallpaper`；
 2. 找到壁纸注入的 `#kimi-wallpaper-style`，在运行时把一段带标记的规则追加到它的 `textContent`；
-3. 规则让 `#kimi-token-usage-panel` 使用 `--kw-menu-surface`、`--kw-card-border`，并加上 `blur(20px) saturate(1.15)`；
-4. 壁纸关闭或重新注入样式后，MutationObserver 会自动补回。
+3. 规则让 `#kimi-token-usage-panel` 和原生 `.ctx-card` 使用 `--kw-menu-surface`、`--kw-card-border`，并加上 `blur(20px) saturate(1.15)`；
+4. 原生 `.ctx-card` 位于 `.composer-card` 内，而后者在壁纸模式下自带 `backdrop-filter`，会成为 backdrop root 导致弹层模糊失效；脚本不会关掉输入框的模糊，而是在 `.chat-dock`（backdrop root 之外）里给弹层垫一层 `#ktu-native-backdrop` 模糊层（相对 `.chat-dock` 绝对定位，因为 `.con` 的 `container-type` 会接管 fixed 包含块），逐帧按矩形差跟随弹层位置、尺寸与圆角，让输入框和弹层同时保持毛玻璃；
+5. 壁纸关闭或重新注入样式后，MutationObserver 会自动补回。
 
 壁纸未运行时，面板使用 Kimi Code 原生的 `--color-menu-bg`、`--shadow-menu` 和 `--p-menu-backdrop`。
 
